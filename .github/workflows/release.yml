@@ -1,0 +1,185 @@
+name: Build & publish FIJALO Czas pracy
+
+# Kod aplikacji jest w prywatnym repo Blink-Laser/Aplikacja-Android-RCP.
+# Ten workflow co 15 min sprawdza, czy na main jest nowy commit; jeśli tak:
+# buduje podpisane APK (release) i publikuje GitHub Release z APK + version.json.
+# Ręcznie: Actions -> "Build & publish FIJALO Czas pracy" -> Run workflow.
+
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Zbuduj i opublikuj nawet bez nowego commita"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  SOURCE_REPO: Blink-Laser/Aplikacja-Android-RCP
+  SOURCE_BRANCH: main
+  APK_FILE: fijalo-czas-pracy.apk
+
+jobs:
+  release:
+    name: Build & publish
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout release repo (state)
+        uses: actions/checkout@v5
+
+      - name: Check for new source commit
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.SOURCE_REPO_TOKEN }}
+          FORCE: ${{ github.event.inputs.force || 'false' }}
+        run: |
+          set -euo pipefail
+          if [ -z "${GH_TOKEN:-}" ]; then
+            echo "::error::Brak sekretu SOURCE_REPO_TOKEN (token z odczytem prywatnego repo z kodem)."
+            exit 1
+          fi
+          SHA="$(gh api "repos/${SOURCE_REPO}/commits/${SOURCE_BRANCH}" --jq .sha)"
+          LAST="$(cat state/last_sha.txt 2>/dev/null || true)"
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          if [ "$SHA" = "$LAST" ] && [ "$FORCE" != "true" ]; then
+            echo "Brak zmian w kodzie ($SHA) - nic do zrobienia."
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Nowy commit: $SHA (poprzedni: ${LAST:-brak})"
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Require signing secrets
+        if: steps.check.outputs.build == 'true'
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ -z "${KEYSTORE_BASE64:-}" ] || [ -z "${STORE_PASSWORD:-}" ] || [ -z "${KEY_PASSWORD:-}" ]; then
+            echo "::error::Brak sekretów KEYSTORE_BASE64 / STORE_PASSWORD / KEY_PASSWORD. Nie publikuję niepodpisanej wersji."
+            exit 1
+          fi
+
+      - name: Checkout app source (private)
+        if: steps.check.outputs.build == 'true'
+        uses: actions/checkout@v5
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ steps.check.outputs.sha }}
+          token: ${{ secrets.SOURCE_REPO_TOKEN }}
+          path: src
+          fetch-depth: 1
+
+      - name: Set up JDK 21
+        if: steps.check.outputs.build == 'true'
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Set up Gradle
+        if: steps.check.outputs.build == 'true'
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build signed release APK
+        if: steps.check.outputs.build == 'true'
+        id: build
+        working-directory: src
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          trap 'rm -f "$RUNNER_TEMP/upload.jks"' EXIT
+
+          LAST_CODE="$(cat ../state/version_code.txt 2>/dev/null || echo 100)"
+          VERSION_CODE=$((LAST_CODE + 1))
+          VERSION_NAME="1.2.$((VERSION_CODE - 100))"
+          TAG_NAME="v${VERSION_NAME}"
+
+          printf '%s' "$KEYSTORE_BASE64" | tr -d '\r\n ' | base64 --decode > "$RUNNER_TEMP/upload.jks"
+          export KEYSTORE_PATH="$RUNNER_TEMP/upload.jks"
+
+          # signingConfigs w projekcie odwołują się też do debug.keystore - tworzymy atrapę, jeśli brak
+          if [ ! -f debug.keystore ]; then
+            keytool -genkeypair -keystore debug.keystore -storepass android -alias androiddebugkey \
+              -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US" >/dev/null 2>&1
+          fi
+
+          chmod +x gradlew
+          ./gradlew :app:assembleRelease --no-daemon \
+            -PGITHUB_REPO="${GITHUB_REPOSITORY}" \
+            -PAPP_VERSION_CODE="$VERSION_CODE" \
+            -PAPP_VERSION_NAME="$VERSION_NAME"
+
+          APK_SRC="$(find app/build/outputs/apk/release -maxdepth 1 -type f -name '*.apk' | sort | head -n 1)"
+          mkdir -p ../out
+          cp "$APK_SRC" "../out/${APK_FILE}"
+
+          NOTES="$(git log -1 --pretty=%s 2>/dev/null || echo 'Nowa wersja aplikacji FIJAŁO Czas pracy')"
+          APK_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG_NAME}/${APK_FILE}"
+          SHA256="$(sha256sum "../out/${APK_FILE}" | cut -d' ' -f1)"
+
+          VERSION_CODE="$VERSION_CODE" VERSION_NAME="$VERSION_NAME" APK_URL="$APK_URL" \
+          NOTES="$NOTES" SHA256="$SHA256" python3 - <<'PYEOF'
+          import json, os
+          with open("../out/version.json", "w", encoding="utf-8") as f:
+              json.dump({
+                  "versionCode": int(os.environ["VERSION_CODE"]),
+                  "versionName": os.environ["VERSION_NAME"],
+                  "apkUrl": os.environ["APK_URL"],
+                  "sha256": os.environ["SHA256"],
+                  "releaseNotes": os.environ["NOTES"],
+                  "mandatory": True,
+              }, f, ensure_ascii=False, indent=2)
+          PYEOF
+
+          echo "version_code=$VERSION_CODE" >> "$GITHUB_OUTPUT"
+          echo "version_name=$VERSION_NAME" >> "$GITHUB_OUTPUT"
+          echo "tag_name=$TAG_NAME" >> "$GITHUB_OUTPUT"
+          cat ../out/version.json
+
+      - name: Publish GitHub Release
+        if: steps.check.outputs.build == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ steps.build.outputs.tag_name }}
+          VERSION_NAME: ${{ steps.build.outputs.version_name }}
+          SOURCE_SHA: ${{ steps.check.outputs.sha }}
+        run: |
+          set -euo pipefail
+          NOTES="$(python3 -c 'import json;print(json.load(open("out/version.json"))["releaseNotes"])')"
+          gh release create "$TAG_NAME" "out/${APK_FILE}" "out/version.json" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "FIJAŁO Czas pracy ${VERSION_NAME}" \
+            --notes "${NOTES}
+
+          Kod źródłowy: commit ${SOURCE_SHA:0:7}" \
+            --latest
+
+      - name: Save state
+        if: steps.check.outputs.build == 'true'
+        env:
+          SOURCE_SHA: ${{ steps.check.outputs.sha }}
+          VERSION_CODE: ${{ steps.build.outputs.version_code }}
+          VERSION_NAME: ${{ steps.build.outputs.version_name }}
+        run: |
+          set -euo pipefail
+          mkdir -p state
+          echo "$SOURCE_SHA" > state/last_sha.txt
+          echo "$VERSION_CODE" > state/version_code.txt
+          git config user.name "github-actions[bot]"
+          git config user.email "41898283+github-actions[bot]@users.noreply.github.com"
+          git add state
+          git commit -m "Release ${VERSION_NAME} (${SOURCE_SHA:0:7})"
+          git push
