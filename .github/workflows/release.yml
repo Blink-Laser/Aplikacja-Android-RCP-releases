@@ -116,6 +116,14 @@ jobs:
               -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US" >/dev/null 2>&1
           fi
 
+          # OkHttp odwołuje się do opcjonalnych bibliotek TLS, których nie ma w aplikacji - bez tego R8 przerywa build
+          cat >> app/proguard-rules.pro <<'PROEOF'
+
+          -dontwarn org.bouncycastle.jsse.**
+          -dontwarn org.conscrypt.**
+          -dontwarn org.openjsse.**
+          PROEOF
+
           chmod +x gradlew
           ./gradlew :app:assembleRelease --no-daemon \
             -PGITHUB_REPO="${GITHUB_REPOSITORY}" \
